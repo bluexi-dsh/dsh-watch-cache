@@ -161,6 +161,72 @@ export function apply(ctx, config = {}) {
   }))
 
   ctx.effect(() => ctx.tools.register({
+    name: 'watch_video',
+    description: '一键代看本地短视频：转帧→亮度+颜色切镜→并发独立视觉观察，直接返回每镜一句 brief 和笔记路径。图片不进主对话。默认等转换最多120秒；只同步观察时长不超过120秒的片段，长片返回 converted 状态，再用 watch_precompute/watch_notes。',
+    parameters: {
+      type: 'object',
+      properties: {
+        video_path: { type: 'string', description: '本地视频文件绝对路径' },
+        stream: { type: 'string', description: '可选新流名；默认 watch-日期时间' },
+        start_seconds: { type: 'number', description: '起始片秒，默认0' },
+        end_seconds: { type: 'number', description: '结束片秒，默认0=到片尾；建议只取想看的片段' },
+        fps: { type: 'number', description: '抽帧率，默认2（对白）；动作片段可5–10' },
+        width: { type: 'number', description: '帧宽度，默认640；读硬字幕不要低于640' },
+        quality: { type: 'number', description: 'JPEG质量，默认75' },
+        concurrency: { type: 'number', description: '并发观察数，默认4（上限8）' },
+        wait_seconds: { type: 'number', description: '最多等转换多少秒，默认120（0=立即返回）' },
+      },
+      required: ['video_path'],
+    },
+    output: { schema: outputSchema, render },
+    timeoutMs: 540000,
+    async execute(args = {}) {
+      try {
+        if (!args.video_path || !fs.existsSync(String(args.video_path))) return { ok: false, error: 'video_path not found' }
+        const stream = String(args.stream || ('watch-' + stamp()))
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(stream)) return { ok: false, error: 'bad stream name' }
+        const dir = path.join(cacheRoot, stream)
+        if (fs.existsSync(dir) && fs.readdirSync(dir).length) return { ok: false, error: 'stream dir already exists and is non-empty: ' + stream }
+        const jobId = 'conv-' + stamp() + '-' + Math.random().toString(36).slice(2, 6)
+        const logPath = path.join(jobsDir, jobId + '.log')
+        const cliArgs = [videoPy, '--video', String(args.video_path), '--stream', stream, '--cache-root', cacheRoot,
+          '--fps', String(args.fps ?? 2), '--width', String(args.width ?? 640), '--quality', String(args.quality ?? 75)]
+        if (Number(args.start_seconds || 0) > 0) cliArgs.push('--start', String(args.start_seconds))
+        if (Number(args.end_seconds || 0) > 0) cliArgs.push('--end', String(args.end_seconds))
+        const pid = launchDetached(videoPython, cliArgs, logPath)
+        const waitMs = Math.max(0, Math.min(300, Number(args.wait_seconds ?? 120))) * 1000
+        const deadline = Date.now() + waitMs
+        while (waitMs > 0 && Date.now() < deadline && !fs.existsSync(path.join(dir, 'info.json')) && pidAlive(pid)) await sleep(300)
+        const info = readJson(path.join(dir, 'info.json'))
+        if (!info) {
+          const st = pidAlive(pid) ? 'converting' : 'failed-before-info'
+          return clean({ ok: st === 'converting', jobId, stream, pid, logPath, state: st,
+            next: st === 'converting' ? '用 watch_cache_status 查询，完成后 watch_precompute 或 watch_observe' : undefined,
+            logTail: st === 'failed-before-info' ? tail(logPath, 1000) : undefined })
+        }
+        const spanMs = Number(info.rangeEndMs ?? info.durationMs) - Number(info.rangeStartMs || 0)
+        if (spanMs > 120000) return clean({ ok: true, state: 'converted', stream, info,
+          next: '片段超过120秒：用 watch_precompute(stream) 后台并发观察，再用 watch_notes 或 watch_observe' })
+        let key = ''
+        try {
+          const hit = await ctx.get('credentials')?.resolve('OPENCODE_GO_API_KEY')
+          key = typeof hit === 'string' ? hit : (hit?.value || '')
+        } catch {}
+        const env = key ? { OPENCODE_GO_API_KEY: key } : {}
+        const result = await runCli(['observe', '--group', 'shot', '--stream', stream, '--all', 'true',
+          '--concurrency', String(Math.max(1, Math.min(8, Number(args.concurrency ?? 4)))),
+          '--maxFramesPerShot', '24', '--cutThreshold', '40', '--colorThreshold', '0.18',
+          '--maxTokens', '6000', '--reasoningEffort', 'low', '--model', model,
+          ...(endpoint ? ['--endpoint', endpoint] : [])], env, 360000)
+        const parsed = JSON.parse(result.stdout)
+        return clean({ ok: true, state: 'done', stream, info, processed: parsed.processed,
+          briefs: parsed.processed.map(x => x.brief).filter(Boolean),
+          notes: parsed.shotBriefs, error: parsed.processed.some(x => x.error) ? 'some shots failed; see processed' : undefined })
+      } catch (error) { return { ok: false, error: String(error?.stderr || error?.message || error).slice(-1500) } }
+    },
+  }))
+
+  ctx.effect(() => ctx.tools.register({
     name: 'watch_capture_start',
     description: '开始实时截屏（看浏览器里的线上视频/直播）：按 fps 连续写入 watch-cache。默认抓主屏；多屏/只看播放器可传 region="x,y,width,height"（左副屏 x 可为负）。截图只进缓存，不进主对话。',
     parameters: {
