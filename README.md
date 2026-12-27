@@ -1,6 +1,20 @@
 # dsh-watch-cache · 观影缓存
 
-> 状态：**早期实验版 0.1.0-alpha.2**。**代看模式是当前主线**：其他 AI/会话可以直接调用 `watch_video` 让独立观察员看短视频并拿回文字笔记。预读同看是实验分支；音频理解、网页播放器自动控制尚未接入。
+> 状态：**早期实验版 0.1.0-alpha.3**。**代看模式是当前主线**：其他 AI/会话可以直接调用 `watch_video` 让独立观察员看短视频并拿回文字笔记。预读同看是实验分支；音频理解、网页播放器自动控制尚未接入。
+
+## 开始前最重要的一件事：你需要自备“能看图片”的模型服务
+
+这个插件本身**不包含视觉模型，也不赠送任何订阅额度**。它负责截帧、切镜、保存缓存；真正“看图写笔记”的，是插件另外调用的一款支持图片输入的模型。因此，只有文本聊天模型、或者只有 DSH 主对话账号，并不等于就能直接跑自动观察员。
+
+| 你有什么 | 能用自动观察员吗 | 说明 |
+|---|---|---|
+| **OpenCode Go 订阅** | ✅ 已验证 | 这是作者目前实际使用的方案。用其中 `deepseek-v4.1-flash` 的视觉能力看缓存帧；需要在你自己的 DSH 本地凭据里配置**你自己的** `OPENCODE_GO_API_KEY`。调用会占**你自己的** OpenCode Go 额度。别人的 Key 和额度不会随插件送给你。 |
+| 其他兼容 OpenAI Chat Completions 的视觉 API | ⚠️ 理论可配、未验证其他家 | 在插件配置中设置 `endpoint`（完整聊天补全地址）和支持图片的 `model`。**当前版本的密钥仍固定从 DSH 凭据 `OPENCODE_GO_API_KEY` 读取**——即使接别家服务，也要把别家的 Key 放在这个条目名下面（名字是历史原因，后续才做通用化）。请自行确认该服务支持多图输入并遵守它自己的计费与隐私规则。 |
+| 只有一个本机运行、兼容 OpenAI 接口的多模态模型 | ⚠️ 未实机验证 | 同样设置 `endpoint` / `model`；当前仍需一个占位 Key 放在 `OPENCODE_GO_API_KEY` 条目中。 |
+| 只有 DeepSeek 官方主模型账号/Key | ❌ 目前不能直接用于本插件的自动观察员 | DeepSeek 官方模型在 DSH 主对话里能读图片；但本插件现在直接连 OpenCode Go 的接口，**尚未接入 DeepSeek 官方账号的鉴权通道**。不能用“主对话能看图”推断插件也能用它。 |
+| 没有任何支持视觉的模型 API | ❌ 自动文字笔记不可用 | 转帧、切镜、屏幕缓存仍可运行；可把缓存交给手动选定的其他观察员，但不会自动生成 `brief`。 |
+
+> 说明：以上“已验证”只指 OpenCode Go + `deepseek-v4.1-flash` 这条路径；其他付费订阅是否包含视觉模型、价格、额度，以及第三方接口能否接受多图，均需按对方说明核对。当前没有“免 Key 公共版”。
 
 ## 两种用法
 
@@ -51,7 +65,7 @@
 - **没有网页播放器控制**：当前屏幕抓帧只读不控；不具备自动暂停/恢复网页视频的工具。
 - 整片预演算很耗时，取决于镜头数、API 延迟和并发；完整 2 小时电影未作为一次流程验证。
 - 实时屏幕抓帧仅 Windows；窗口被遮挡会截到遮挡物，多屏需用物理像素 `region` 指定区域。
-- 需要 OpenCode Go 的视觉接口及密钥（默认模型 `deepseek-v4.1-flash`）；会按调用计费/占额度。也可通过配置 `endpoint` 指向兼容 OpenAI Chat Completions 的服务。
+- 自动观察员需要**自备支持图片输入的模型服务**（见开头表格）。已验证的是 OpenCode Go 的 `deepseek-v4.1-flash`；也可配置 `endpoint` / `model` 接兼容服务。费用和额度由你自己的服务账户承担。
 - 不自动清理缓存；帧文件会持续占用磁盘。请自行管理 `watch-cache/` 下的旧目录。
 - 低清/小字台词可能误读：需要读硬字幕时建议 `width>=640, quality>=75`；`watch_observe` 的返回只是候选描述，重要结论请回查原帧或原音频。
 - 还没有 npm 发布、CI 测试或独立安全审计。请只在可信的本地环境安装。
@@ -81,7 +95,7 @@
      capturePython: 'C:\Tools\py311\python.exe'
      videoPython: 'C:\Tools\py311\python.exe'
      ```
-4. 为会话外观察员准备 OpenCode Go 访问：在 DSH 本地凭据里保存 `OPENCODE_GO_API_KEY`（或让该环境变量可见）。默认调用 `deepseek-v4.1-flash`。若使用其他兼容接口，配置 `endpoint: 'https://<host>/v1/chat/completions'` 和相应模型名。
+4. 准备视觉模型服务（见开头表格）：默认验证路径是在你自己的 DSH 本地凭据保存 `OPENCODE_GO_API_KEY`，默认调用 OpenCode Go 的 `deepseek-v4.1-flash`。若使用其他兼容服务，配置 `endpoint: 'https://<host>/v1/chat/completions'`、相应 `model`，并把该服务的 Key 放到同一个 `OPENCODE_GO_API_KEY` 条目（当前版本尚不支持自定义凭据名）。
 5. 安装完成后，当前会话应出现这些工具：
 
    | 工具 | 用途 |
@@ -95,7 +109,7 @@
    | `watch_cue` | 按片中秒数只解锁已播镜头的简报 |
    | `watch_notes` | 默认读一镜一句总表；`full:true` 才读详细 digest |
 
-可选的插件配置项：`cacheRoot`（默认 `~/.dsh/watch-cache`）、`toolsDir`、`capturePython`、`videoPython`、`nodeExecutable`、`model`、`endpoint`。默认值适用大多数桌面环境；不必改 `toolsDir`，它默认使用包内 `runtime/`。
+可选的插件配置项：`cacheRoot`（默认 `~/.dsh/watch-cache`）、`toolsDir`、`capturePython`、`videoPython`、`nodeExecutable`、`model`、`endpoint`。默认值适用大多数桌面环境；不必改 `toolsDir`，它默认使用包内 `runtime/`。**注意：`endpoint` 和 `model` 可以改，凭据名目前固定是 `OPENCODE_GO_API_KEY`。**
 
 ## 快速使用
 
