@@ -1,0 +1,8 @@
+# Minimal default row. Optional absolute paths (capturePython, videoPython,
+# cacheRoot, toolsDir, nodeExecutable, endpoint, model) can be added here or
+# overridden in the profile patch after installation.
+- insert:
+    - id: dsh-watch-cache
+      name: dsh-watch-cache
+      config:
+        model: deepseek-v4.1-flash
