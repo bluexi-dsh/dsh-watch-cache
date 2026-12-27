@@ -1,0 +1,137 @@
+# dsh-watch-cache · 观影缓存
+
+> 状态：**早期实验版 0.1.0-alpha.1**。画面缓存、分镜、会话外观察和本地预演算已跑通；音频理解、网页播放器联动尚未接入。它会省掉主对话的图片 token，不是实时闭眼陪看。
+
+一个给 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai) 用的 host-only 插件：把本地电影或电脑屏幕上正在播放的视频变成带时间轴的帧缓存，再由独立的视觉观察员把每个镜头写成一句简短文字。**原图只留在硬盘上，主对话只看文字笔记。**
+
+## 它解决什么
+
+直接让主对话读几十张视频截图，会让图片一直留在上下文里，越看越贵、越看越挤。这个插件把“看画面”拆出去：
+
+```
+本地电影 → video-to-cache.py → frames/ + manifest.jsonl + info.json
+屏幕播放 → screen_capture.py → 同一套缓存（按设置 fps 抓屏）
+                              ↓
+                    亮度突变 + 孤立颜色突变 = 切镜
+                              ↓
+             每个镜头均匀取最多 24 帧 → 独立视觉 API 调用
+                              ↓
+               notes/sNNNN.md（详细）+ shot-briefs.md（一镜一句）
+                              ↓
+                  主对话只读 brief / watch_cue
+```
+
+- 独立调用只看到当前镜头的帧，**不继承主对话历史**；图片不会进入主对话。
+- 默认按镜头总结（不是按固定秒数乱切）：一个镜头一句 ≤50 字 `brief`，详细笔记留盘，需要时回查。
+- `watch_precompute` 可在后台并发预演算整片；`watch_cue` 按播放秒数只解锁已经播到的镜头，不在用户观看前泄露后面的内容。
+- 不重做音频/字幕。语音转写、声音理解是另一条线，尚未并入本插件。
+
+## 已验证的范围
+
+在 Windows 11 x64、DSH `0.3.0-rc.4` 上实测：
+
+- 本地短视频转换（MP4/H.264 + AAC）与 `--start/--end` 定点转换；
+- 屏幕主屏 / 负 x 左副屏区域实时抓帧（2fps、宽640、JPEG75）；
+- 合成视频、真实电影片段、B站页面视频的“帧缓存→分镜→观察员→文字笔记”；
+- `watch_precompute` 并发4路：45 秒、4 镜约 29 秒完成；
+- 《痴迷》终幕 1:30:55–1:44:15：18 分钟区间转帧约 4 分 09 秒、44 个叙事镜头的观察约 2 分 52 秒（早期测试数据，机器和网络不同会变）。
+
+这是原型数据，不代表任意电影都准确。**长镜头、极慢淡入淡出、闪白、快速摇镜、小字幕都可能误切或漏信息**；画面笔记也不能证明台词是谁说的。
+
+## 未完成 / 已知限制
+
+- **没有集成音频**：没有语音转写、说话人分离、语气/音乐/音效理解。它只读画面和画面内可见文字（硬字幕）。
+- **没有网页播放器控制**：当前屏幕抓帧只读不控；不具备自动暂停/恢复网页视频的工具。
+- 整片预演算很耗时，取决于镜头数、API 延迟和并发；完整 2 小时电影未作为一次流程验证。
+- 实时屏幕抓帧仅 Windows；窗口被遮挡会截到遮挡物，多屏需用物理像素 `region` 指定区域。
+- 需要 OpenCode Go 的视觉接口及密钥（默认模型 `deepseek-v4.1-flash`）；会按调用计费/占额度。也可通过配置 `endpoint` 指向兼容 OpenAI Chat Completions 的服务。
+- 不自动清理缓存；帧文件会持续占用磁盘。请自行管理 `watch-cache/` 下的旧目录。
+- 低清/小字台词可能误读：需要读硬字幕时建议 `width>=640, quality>=75`；`watch_observe` 的返回只是候选描述，重要结论请回查原帧或原音频。
+- 还没有 npm 发布、CI 测试或独立安全审计。请只在可信的本地环境安装。
+
+## 安装（DSH desktop profile）
+
+本仓库是可直接安装的 DSH bundle（`package.json` 里声明 `dsh.bundle.patch`）。
+
+1. 把本目录放到一个**持久、非临时的英文路径**（或用 `git clone`）。不要放在 `%TEMP%`。
+2. 在 DSH 的插件管理页面选择从本地目录添加插件，或命令行：
+
+   ```powershell
+   dsh plugin --profile <你的profile> add <dsh-watch-cache目录>
+   ```
+
+   当前已在 Windows x64、DSH 0.3.0-rc.4 验证；Windows 上的 desktop profile 常为 `desktop`。装完按提示重启/重载。
+3. 准备一个 Python 3.10+ 环境，安装依赖：
+
+   ```powershell
+   python -m pip install pillow numpy opencv-python-headless
+   ```
+
+   - 屏幕抓帧用 Pillow + NumPy；本地视频转换用 OpenCV + NumPy。
+   - 如果 `python` 不在 PATH 或不方便换环境，在插件配置里设置：
+
+     ```yaml
+     capturePython: 'C:\Tools\py311\python.exe'
+     videoPython: 'C:\Tools\py311\python.exe'
+     ```
+4. 为会话外观察员准备 OpenCode Go 访问：在 DSH 本地凭据里保存 `OPENCODE_GO_API_KEY`（或让该环境变量可见）。默认调用 `deepseek-v4.1-flash`。若使用其他兼容接口，配置 `endpoint: 'https://<host>/v1/chat/completions'` 和相应模型名。
+5. 安装完成后，当前会话应出现这些工具：
+
+   | 工具 | 用途 |
+   |---|---|
+   | `watch_convert` | 本地视频 → 帧缓存 + 时间轴（后台运行，支持 `wait_seconds`） |
+   | `watch_capture_start` / `watch_capture_stop` | 主屏或 `region` 实时抓帧（0.2–6fps 可调） |
+   | `watch_cache_status` | 查看帧数、批次数或分镜进度 |
+   | `watch_observe` | 对下一批/下一镜调用独立视觉观察员，返回 `brief` |
+   | `watch_precompute` | 后台整片并发预演算（默认并发4） |
+   | `watch_cue` | 按片中秒数只解锁已播镜头的简报 |
+   | `watch_notes` | 默认读一镜一句总表；`full:true` 才读详细 digest |
+
+可选的插件配置项：`cacheRoot`（默认 `~/.dsh/watch-cache`）、`toolsDir`、`capturePython`、`videoPython`、`nodeExecutable`、`model`、`endpoint`。默认值适用大多数桌面环境；不必改 `toolsDir`，它默认使用包内 `runtime/`。
+
+## 快速使用
+
+在 DSH 对话里直接说，例如：
+
+> 把 `D:\电影\某片.mp4` 从 30:00 到 30:45 转成帧缓存，叫 `movie-test`；按镜头预演算；然后给我每镜一句的简报。
+
+对应工具调用通常是：
+
+1. `watch_convert(video_path, stream, fps=2, width=640, quality=75, start_seconds=1800, end_seconds=1845, wait_seconds=45)`
+2. `watch_observe(stream, max_batches=1)`，或 `watch_precompute(stream, concurrency=4)` 后台整片跑
+3. `watch_notes(stream)` 读一镜一句；需要细节时再读 `notes/sNNNN.md`
+4. 预演算后的同步观看：`watch_cue(stream, at_seconds=<当前播放到第几秒>)`，只返回已经播完的镜头
+
+实时看网页视频：
+
+1. 把浏览器播放器窗口放在主屏或指定副屏区域，确认窗口没有被遮挡；
+2. `watch_capture_start(stream='screen-测试', fps=2, width=640, quality=75, region='x,y,w,h', duration_seconds=20)`；
+3. 结束后 `watch_observe(stream)`；详细笔记留在 `watch-cache/<stream>/notes/`。
+
+主对话只调用 `watch_observe` / `watch_notes` / `watch_cue` 即可拿到文字；不要在主对话里直接对 `frames/` 调用 `read_image`，否则仍会把图片塞进上下文。
+
+## 隐私与费用
+
+- 原始帧、字幕、笔记都保存在本机 `cacheRoot`。
+- `watch_observe` 会把当前镜头采样帧（JPEG base64）发送给你配置的视觉接口；本插件当前**不发送音频**。上传前请确认该服务的隐私与计费规则。
+- 每个镜头一次独立请求，默认最多 24 帧；并发会增加同时请求数。失败或限流时用 `watch_cache_status` 查看进度，重新调用即可继续未完成镜头。
+
+## 目录结构
+
+```
+dsh-watch-cache/
+  index.js                 DSH host 插件与工具注册
+  runtime/watch-cache.mjs  缓存、分镜、预演算、cue、观察员
+  runtime/screen_capture.py  实时屏幕采集
+  runtime/video-to-cache.py  本地视频转换
+  locale/zh.json, en.json, icon.svg
+  cordis.patch.yml
+```
+
+## 设计取舍
+
+- 切镜：64×36 灰度平均绝对差 ≥40 判硬切；另以 64×36 RGB 直方图差异 ≥0.18 且为孤立尖峰抓色温/暗场转场。阈值在《痴迷》和 B站样本上校准，不是通用电影分割器。
+- 默认每镜最多 24 帧；超过才均匀抽稀。时间由缓存帧时间决定，1fps 和 2fps 下同样秒数的“镜头长”不同；属于采样粒度，不是电影学定义。
+- 观察员只写 `brief`（≤50字）和详细笔记，不负责给出绝对可靠的剧情结论；音频、角色身份、因果均需另证。
+
+欢迎试用后反馈误切、漏看、字幕误读或安装问题。等音频与播放器联动完成后再补完整功能。
