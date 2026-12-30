@@ -1,8 +1,8 @@
 {
   "name": "dsh-watch-cache",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "private": true,
-  "description": "把本地电影或实时屏幕转成带时间轴的帧缓存，由会话外视觉观察员写回限字分镜笔记。",
+  "description": "把本地电影、B站视频或实时屏幕转成带时间轴的帧缓存，由会话外视觉观察员写回限字分镜笔记。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",

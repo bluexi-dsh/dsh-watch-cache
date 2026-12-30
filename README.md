@@ -1,6 +1,6 @@
 # dsh-watch-cache · 观影缓存
 
-> 状态：**早期实验版 0.1.0-alpha.3**。**代看模式是当前主线**：其他 AI/会话可以直接调用 `watch_video` 让独立观察员看短视频并拿回文字笔记。预读同看是实验分支；音频理解、网页播放器自动控制尚未接入。
+> 状态：**早期实验版 0.1.0-alpha.4**。**代看模式是当前主线**：其他 AI/会话可以直接调用 `watch_video`（本地文件）或 `watch_bilibili`（B站 BV 号/链接，插件先下载到本机再代看）让独立观察员看视频并拿回文字笔记。预读同看是实验分支；音频理解、网页播放器自动控制尚未接入。
 
 ## 开始前最重要的一件事：你需要自备“能看图片”的模型服务
 
@@ -45,6 +45,21 @@
 - `watch_precompute` 可在后台并发预演算整片；`watch_cue` 按播放秒数只解锁已经播到的镜头，不在用户观看前泄露后面的内容。
 - `watch_video` 是给其他 AI 的一键代看入口：给本地短视频路径和可选的起止秒，它自动完成转帧+分镜+观察并返回每镜一句。
 - 不重做音频/字幕。语音转写、声音理解是另一条线，尚未并入本插件。
+
+## B站视频（0.1.0-alpha.4 新增）
+
+不用先手动下载——给 `watch_bilibili` 一个 BV 号或视频链接（支持 `?p=2` 分P 和起止秒）即可：
+
+```json
+{"bvid":"BV1tW2nzgEjq","start_seconds":0,"end_seconds":60,"fps":2,"width":640,"quality":75}
+```
+
+它做的事：`x/web-interface/view` 取标题/时长/分P cid → `x/player/playurl` 取 durl 直链（单文件 mp4）→ 下载到 `cacheRoot/.bilibili/<BV>-p<页>-<cid>.mp4`（已有同尺寸文件会复用）→ 之后与 `watch_video` 完全同一条管线（转帧→切镜→独立观察→brief/笔记）。返回结果多一个 `source`：`title/owner/durationSec/cid/page/videoQuality/file`。
+
+- 匿名请求一般拿到 360P–720P；本机若有 `~/.bili-ai/credentials.json`（B站登录凭据，可选）会自动带上 cookie 争取更高画质。不需要登录也能用。
+- 默认拒绝总时长超过 1800 秒的视频（`max_seconds` 可调），免得把整部电影拖下来；长片请等后续版本做分段拉流。
+- 只支持 `durl`（单文件 mp4）的普通投稿；纯 dash / 付费 / 地区限制的视频会直接报错，不绕过。
+- B站 CC 字幕还没接，读的是画面里的硬字幕；有些 UP 的字幕是自动字幕或内嵌字幕，不在画面里就读不到。
 
 ## 已验证的范围
 
@@ -101,6 +116,7 @@
    | 工具 | 用途 |
    |---|---|
    | `watch_video` | **其他 AI 一键代看本地短视频**：自动转换 + 切镜 + 并发观察，返回每镜 brief；片段超过120秒只转帧，再用预读 |
+   | `watch_bilibili` | **B站视频一键代看**（0.1.0-alpha.4）：给 BV 号或视频链接，先下载直链到 `.bilibili/` 再走同一套转换 + 观察；支持分P、起止秒 |
    | `watch_convert` | 本地视频 → 帧缓存 + 时间轴（后台运行，支持 `wait_seconds`） |
    | `watch_capture_start` / `watch_capture_stop` | 主屏或 `region` 实时抓帧（0.2–6fps 可调） |
    | `watch_cache_status` | 查看帧数、批次数或分镜进度 |
@@ -156,6 +172,7 @@ dsh-watch-cache/
   runtime/watch-cache.mjs  缓存、分镜、预演算、cue、观察员
   runtime/screen_capture.py  实时屏幕采集
   runtime/video-to-cache.py  本地视频转换
+  runtime/bili-fetch.mjs     B站视频取直链并下载到 .bilibili/（watch_bilibili 用）
   locale/zh.json, en.json, icon.svg
   cordis.patch.yml
 ```

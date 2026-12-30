@@ -60,6 +60,7 @@ export function apply(ctx, config = {}) {
   const watchCli = path.join(toolsDir, 'watch-cache.mjs')
   const capturePy = path.join(toolsDir, 'screen_capture.py')
   const videoPy = path.join(toolsDir, 'video-to-cache.py')
+  const biliFetch = path.join(toolsDir, 'bili-fetch.mjs')
   const jobsDir = path.join(cacheRoot, '.jobs')
   fs.mkdirSync(jobsDir, { recursive: true })
 
@@ -220,6 +221,87 @@ export function apply(ctx, config = {}) {
           ...(endpoint ? ['--endpoint', endpoint] : [])], env, 360000)
         const parsed = JSON.parse(result.stdout)
         return clean({ ok: true, state: 'done', stream, info, processed: parsed.processed,
+          briefs: parsed.processed.map(x => x.brief).filter(Boolean),
+          notes: parsed.shotBriefs, error: parsed.processed.some(x => x.error) ? 'some shots failed; see processed' : undefined })
+      } catch (error) { return { ok: false, error: String(error?.stderr || error?.message || error).slice(-1500) } }
+    },
+  }))
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'watch_bilibili',
+    description: 'B站视频一键代看：传 BV 号或视频链接（支持分P、起止秒），插件先取 B站直链把视频下载到本机 .bilibili/ 缓存，再走同一套转帧→切镜→并发独立视觉观察，返回每镜一句 brief 和笔记路径。原图不进主对话。超过 120 秒的片段只转帧，返回 converted，再用 watch_precompute/watch_notes；默认拒绝超过 1800 秒的视频（max_seconds 可调）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        bvid: { type: 'string', description: 'B站 BV 号或视频链接，如 BV1tW2nzgEjq 或 https://www.bilibili.com/video/BV1tW2nzgEjq/?p=2' },
+        page: { type: 'number', description: '分P 序号，默认 1（链接里有 ?p= 时以链接为准）' },
+        start_seconds: { type: 'number', description: '起始片秒，默认 0' },
+        end_seconds: { type: 'number', description: '结束片秒，默认 0＝到片尾；只想看一小段就只给这段' },
+        fps: { type: 'number', description: '抽帧率，默认 2（对白）；动作片段可 5–10' },
+        width: { type: 'number', description: '帧宽度，默认 640；读硬字幕不要低于 640' },
+        quality: { type: 'number', description: 'JPEG 质量，默认 75' },
+        concurrency: { type: 'number', description: '并发观察数，默认 4（上限 8）' },
+        wait_seconds: { type: 'number', description: '最多等转换多少秒，默认 120（0＝立即返回）' },
+        stream: { type: 'string', description: '可选新流名；默认 bili-日期时间' },
+        max_seconds: { type: 'number', description: '视频总时长超过这个秒数就拒绝整段下载，默认 1800' },
+      },
+      required: ['bvid'],
+    },
+    output: { schema: outputSchema, render },
+    timeoutMs: 600000,
+    async execute(args = {}) {
+      try {
+        const raw = String(args.bvid || '')
+        const mm = /BV[0-9A-Za-z]{10}/.exec(raw)
+        if (!mm) return { ok: false, error: '没有找到 BV 号：请传 BV 号或视频链接' }
+        const stream = String(args.stream || ('bili-' + stamp()))
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(stream)) return { ok: false, error: 'bad stream name' }
+        const dir = path.join(cacheRoot, stream)
+        if (fs.existsSync(dir) && fs.readdirSync(dir).length) return { ok: false, error: 'stream dir already exists and is non-empty: ' + stream }
+        const fetchArgs = [biliFetch, '--bvid', raw, '--out', path.join(cacheRoot, '.bilibili'), '--max-seconds', String(args.max_seconds ?? 1800)]
+        if (args.page) fetchArgs.push('--page', String(args.page))
+        let metaOut = ''
+        try {
+          ;({ stdout: metaOut } = await execFileP(nodeExe, fetchArgs, { cwd: toolsDir, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 480000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }))
+        } catch (e) {
+          return { ok: false, error: 'bilibili fetch failed: ' + String(e?.stdout || e?.message || e).slice(-800) }
+        }
+        const meta = JSON.parse(String(metaOut).trim().split(/\r?\n/).pop())
+        if (!meta.ok) return { ok: false, error: meta.error || 'bilibili fetch failed' }
+        const source = { bvid: meta.bvid, cid: meta.cid, page: meta.page, title: meta.title, owner: meta.owner, durationSec: meta.durationSec, videoQuality: meta.quality, file: meta.file, sizeBytes: meta.sizeBytes, cached: meta.cached }
+        const jobId = 'conv-' + stamp() + '-' + Math.random().toString(36).slice(2, 6)
+        const logPath = path.join(jobsDir, jobId + '.log')
+        const cliArgs = [videoPy, '--video', String(meta.file), '--stream', stream, '--cache-root', cacheRoot,
+          '--fps', String(args.fps ?? 2), '--width', String(args.width ?? 640), '--quality', String(args.quality ?? 75)]
+        if (Number(args.start_seconds || 0) > 0) cliArgs.push('--start', String(args.start_seconds))
+        if (Number(args.end_seconds || 0) > 0) cliArgs.push('--end', String(args.end_seconds))
+        const pid = launchDetached(videoPython, cliArgs, logPath)
+        const waitMs = Math.max(0, Math.min(300, Number(args.wait_seconds ?? 120))) * 1000
+        const deadline = Date.now() + waitMs
+        while (waitMs > 0 && Date.now() < deadline && !fs.existsSync(path.join(dir, 'info.json')) && pidAlive(pid)) await sleep(300)
+        const info = readJson(path.join(dir, 'info.json'))
+        if (!info) {
+          const st = pidAlive(pid) ? 'converting' : 'failed-before-info'
+          return clean({ ok: st === 'converting', source, jobId, stream, pid, logPath, state: st,
+            next: st === 'converting' ? '用 watch_cache_status 查询，完成后 watch_precompute 或 watch_observe' : undefined,
+            logTail: st === 'failed-before-info' ? tail(logPath, 1000) : undefined })
+        }
+        const spanMs = Number(info.rangeEndMs ?? info.durationMs) - Number(info.rangeStartMs || 0)
+        if (spanMs > 120000) return clean({ ok: true, state: 'converted', source, stream, info,
+          next: '片段超过120秒：用 watch_precompute(stream) 后台并发观察，再用 watch_notes 或 watch_observe' })
+        let key = ''
+        try {
+          const hit = await ctx.get('credentials')?.resolve('OPENCODE_GO_API_KEY')
+          key = typeof hit === 'string' ? hit : (hit?.value || '')
+        } catch {}
+        const env = key ? { OPENCODE_GO_API_KEY: key } : {}
+        const result = await runCli(['observe', '--group', 'shot', '--stream', stream, '--all', 'true',
+          '--concurrency', String(Math.max(1, Math.min(8, Number(args.concurrency ?? 4)))),
+          '--maxFramesPerShot', '24', '--cutThreshold', '40', '--colorThreshold', '0.18',
+          '--maxTokens', '6000', '--reasoningEffort', 'low', '--model', model,
+          ...(endpoint ? ['--endpoint', endpoint] : [])], env, 360000)
+        const parsed = JSON.parse(result.stdout)
+        return clean({ ok: true, state: 'done', source, stream, info, processed: parsed.processed,
           briefs: parsed.processed.map(x => x.brief).filter(Boolean),
           notes: parsed.shotBriefs, error: parsed.processed.some(x => x.error) ? 'some shots failed; see processed' : undefined })
       } catch (error) { return { ok: false, error: String(error?.stderr || error?.message || error).slice(-1500) } }
